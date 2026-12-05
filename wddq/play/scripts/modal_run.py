@@ -12,7 +12,10 @@ from pathlib import Path
 
 import modal
 
-REPO = Path(__file__).resolve().parents[3]
+# Modal re-imports this file inside the container as /root/modal_run.py, where the
+# checkout is already mounted at /opt/WDDQ.
+_here = Path(__file__).resolve()
+REPO = _here.parents[3] if len(_here.parents) > 3 else Path("/opt/WDDQ")
 app = modal.App("wddq-play")
 
 image = (
