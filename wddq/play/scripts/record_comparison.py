@@ -30,6 +30,8 @@ p.add_argument("--old", default="1:10:4", help="group:model_steps:decoder_steps 
 p.add_argument("--new", default="2:4:2")
 p.add_argument("--frame", default="", help="start image, then hold forward + sprint; default: replay a recorded outdoor run")
 p.add_argument("--picks", default="0", help="recorded runs to replay, e.g. 0,1,2 (see candidates.jpg)")
+p.add_argument("--hold", default="", help="instead of replaying the player, hold forward + sprint and tap jump "
+               "every N ticks; comma list of N, 0 = never jump")
 p.add_argument("--seed", type=int, default=0)
 args = p.parse_args()
 out_dir = Path(os.environ.get("WDDQ_OUT_DIR", "out")) / "comparison"
@@ -89,8 +91,15 @@ else:
     for i, c in enumerate(cands):
         print(f"candidate {i}: forward {c[0]:.2f} sky {c[1]:.2f} {c[2]} @ {c[3]}", flush=True)
     # replay what the player did from that frame on
-    runs = [(f"pick{i}", cands[i][4], [tok.encode(a) for a in cands[i][5]])
-            for i in map(int, args.picks.split(",")) if i < len(cands)]
+    runs = []
+    for i in (i for i in map(int, args.picks.split(",")) if i < len(cands)):
+        if not args.hold:
+            runs.append((f"pick{i}", cands[i][4], [tok.encode(a) for a in cands[i][5]]))
+        for every in map(int, args.hold.split(",")) if args.hold else ():
+            held = [{"forward", "sprint"} | ({"jump"} if every and t % every < 2 else set()) for t in range(n_new)]
+            runs.append((f"pick{i}_hold{every}", cands[i][4],
+                         [(np.array([k in h for k in KEYS]), np.zeros(2, dtype=bool), np.zeros(2, dtype=np.float32))
+                          for h in held]))
 
 dev = torch.device("cuda")
 torch.backends.cuda.matmul.allow_tf32 = True
