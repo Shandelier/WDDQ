@@ -260,6 +260,8 @@ class EpisodeData:
                         f"{options['framebufferHeight']=} but {options['windowHeight']=} for {self.dirpath}"
                     )
                     minerec_height = options["windowHeight"]
+                else:
+                    minerec_height = options["framebufferHeight"]
 
                 if minerec_height != 720:
                     log.info(f"episode at {self.dirpath} using {minerec_height=}")
