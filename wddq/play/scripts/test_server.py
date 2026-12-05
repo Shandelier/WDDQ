@@ -51,7 +51,8 @@ async def main():
             t0 = time.time()
             await wait_status(ws, lambda m: m.get("state") == "ready", 1500)
             print(f"server ready after {time.time() - t0:.0f}s", flush=True)
-            for group, steps, ae in ((1, 4, 1), (2, 4, 2), (4, 4, 2), (4, 10, 2), (1, 10, 4)):
+            configs = ((1, 4, 1), (2, 4, 2), (4, 4, 2), (4, 10, 2), (1, 10, 4))
+            for group, steps, ae in configs[1:2] if "--quick" in sys.argv else configs:
                 await ws.send_json({"cfg": {"group": group, "steps": steps, "ae_steps": ae}})
                 await wait_status(ws, lambda m: m.get("state") == "ready" and m.get("group") == group, 60)
 
@@ -77,9 +78,18 @@ async def main():
                       f"p95 {np.percentile(gaps, 95):.0f} max {gaps.max():.0f} | server says {status.get('ms')} ms/frame "
                       f"(memory {status.get('ms_pred')} model {status.get('ms_diff')} decoder {status.get('ms_ae')}) "
                       f"vram {status.get('vram_gb')} GB", flush=True)
-            await ws.close()
+            # Stop the server while a client is still connected: it must exit and free the GPU.
+            proc.terminate()
+            t0 = time.time()
+            try:
+                await asyncio.to_thread(proc.wait, 30)
+                print(f"server exited {time.time() - t0:.1f}s after SIGTERM (code {proc.returncode})", flush=True)
+            except subprocess.TimeoutExpired:
+                print("FAILED: server still running 30s after SIGTERM", flush=True)
+                raise SystemExit(1)
     finally:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.kill()
 
 
 asyncio.run(main())

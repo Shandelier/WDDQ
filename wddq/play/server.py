@@ -360,8 +360,17 @@ def main():
         for target in (game.run_model, game.run_sampler, game.run_sender):
             threading.Thread(target=target, daemon=True).start()
 
+    async def on_shutdown(app):
+        # Ctrl+C / SIGTERM must always end the process and free the GPU, even with players
+        # still connected or a worker thread in the middle of a CUDA call.
+        threading.Timer(5.0, os._exit, (0,)).start()
+        for ws, _ in list(game.clients):
+            await ws.close(code=1001, message=b"server shutting down")
+
     app.on_startup.append(on_startup)
-    web.run_app(app, host=args.host, port=args.port)
+    app.on_shutdown.append(on_shutdown)
+    web.run_app(app, host=args.host, port=args.port, shutdown_timeout=2.0)
+    os._exit(0)  # skip interpreter teardown: daemon threads may still hold CUDA state
 
 
 if __name__ == "__main__":
