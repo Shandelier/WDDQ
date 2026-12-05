@@ -57,7 +57,7 @@ eng = Engine(model)
 eng.optimize(cast=False, fast_memory=True)
 fast = rollout(eng, "fast memory, eager")
 cmp(ref, fast, "stock vs fast-memory")
-del eng.encoder_state
+eng.encoder_state = None
 torch.cuda.empty_cache()
 torch.cuda.reset_peak_memory_stats()
 

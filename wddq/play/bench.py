@@ -2,7 +2,7 @@
 
     python -m wddq.play.bench --frames-dir start_frames --configs 1:4:2,2:4:2,4:4:2 --out bench.jpg
 
-A config is group:model_steps:decoder_steps. --stock skips compilation (original speed).
+A config is group:model_steps:decoder_steps. --stock runs the reference loop without the speed-ups.
 """
 
 import os

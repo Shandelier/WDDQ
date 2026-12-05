@@ -82,9 +82,10 @@ adds inference-only speed-ups that leave the weights untouched:
 
 - weight matrices are stored in bf16 once instead of being cast on every call;
 - the diffuser, the pixel decoder and the predictor are compiled with `torch.compile` (CUDA graphs);
-- the single-step gated delta rule is written in plain PyTorch so the predictor compiles as one
-  graph; the 3.7 GB temporal memory is kept in per-layer buffers and updated in place, where the
-  stock loop rebuilds it on every frame (10.5 GB peak, which does not fit a 10 GB card);
+- `GatedDeltaNet.init_step_memory()` switches single-step calls to a plain-PyTorch gated delta
+  rule, so the predictor compiles as one graph; the 3.7 GB temporal memory then lives in per-layer
+  buffers and is updated in place, where the stock loop builds a new copy on every frame
+  (10.5 GB peak, which does not fit a 10 GB card);
 - optionally the 4-frame latent chunk is regenerated every 2 or 4 frames instead of every frame
   (`--group`), trading input lag for speed.
 
@@ -100,6 +101,9 @@ against the real frames (rollouts are stochastic; only averages are comparable).
 | 2:4:2 | reacts every 2 frames | 0.333 | 21.1 |
 | 4:10:2 | reacts every 4 frames, full model steps | 0.328 | 22.8 |
 | 4:4:2 | reacts every 4 frames | 0.335 | 25.4 |
+
+On an RTX 3080 (10 GB) the play server delivers 15.5, 18.5 and 19.5 fps at `1:4:2`, `2:4:2` and
+`4:4:2`, using 6.6 GB.
 
 `python -m wddq.play.bench` reports the frame rate on your GPU, and
 `python -m wddq.play.scripts.eval_quality` reproduces the table (after

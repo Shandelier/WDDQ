@@ -47,6 +47,12 @@ class ShortConv(nn.Module):
 
 
 GDNState = tuple[Tensor | None, Tensor | None]
+GDNStepUpdate = tuple[Tensor, Tensor, Tensor]  # decay, k, u
+
+
+def gated_delta_update(memory: Tensor, decay: Tensor, k: Tensor, u: Tensor) -> Tensor:
+    """Advance a step memory in place: memory <- decay * memory + k (x) u."""
+    return memory.mul_(decay.unsqueeze(-1)).addcmul_(k.unsqueeze(-1), u.unsqueeze(-2))
 
 
 class GatedDeltaNet(nn.Module):
@@ -87,6 +93,74 @@ class GatedDeltaNet(nn.Module):
 
         self.head_norm = RMSNorm(head_dim, affine=False)
 
+        # Optional in-place memory for step-at-a-time inference, see init_step_memory().
+        self.register_buffer("step_memory", None, persistent=False)
+
+    def init_step_memory(self, n_sequences: int) -> None:
+        """Keep the memory matrix inside the module instead of passing it as state.
+
+        Afterwards a single-step call (T == 1) only reads the memory and returns the
+        factors (decay, k, u) of its update in place of a new memory state; the caller
+        commits them with gated_delta_update(self.step_memory, decay, k, u). A step can
+        therefore be recomputed with other inputs without copying the memory, and the
+        whole step is plain PyTorch, so it can be compiled together with its caller.
+
+        n_sequences is the kernel batch size, B * N.
+        """
+        self.step_memory = torch.zeros(
+            n_sequences,
+            self.n_heads,
+            self.head_dim,
+            self.head_dim,
+            device=self.qkvo_weight.device,
+        )
+
+    def _forward_step(
+        self, input_BTND: Tensor, mod_BTD: Tensor, state: GDNState | None
+    ) -> tuple[Tensor, tuple[GDNStepUpdate, Tensor | None]]:
+        """One step of the gated delta rule against self.step_memory (same math as
+        fla's fused_recurrent_gated_delta_rule with use_qk_l2norm_in_kernel=True):
+
+            u = beta * (v - decay * S^T k)
+            o = decay * S^T q + (k . q) * u        (= S_new^T q, S_new = decay * S + k (x) u)
+        """
+        B, T, N, _ = input_BTND.shape
+        dtype = input_BTND.dtype
+        conv_state = None if state is None else state[1]
+
+        x_BTND = self.in_norm(input_BTND) * mod_BTD[:, :, None, :]
+        qkv_BTND = x_BTND @ self.qkvo_weight[:3].flatten(0, 1).to(dtype).t()
+        qkv_BTD = qkv_BTND.transpose(1, 2).reshape(B * N, T, 3 * self.dim)
+        if self.conv_kernel_size is not None:
+            qkv_BTD, conv_state = self.conv(qkv_BTD, state=conv_state)
+        q_Bhd, k_Bhd, v_Bhd = (
+            qkv_BTD[:, 0].float().unflatten(-1, (self.n_heads * 3, self.head_dim)).chunk(3, dim=-2)
+        )
+
+        g_BTh, beta_BTh, scale_BTh = self.gate_proj(
+            x_BTND.transpose(1, 2).reshape(B * N, T, -1)
+        ).chunk(3, dim=-1)
+        g_BTh = -F.sigmoid(g_BTh.float() + self.gate_bias_h).to(dtype)
+        decay_Bh1 = g_BTh[:, 0].float().exp().unsqueeze(-1)
+        beta_Bh1 = beta_BTh[:, 0].sigmoid().float().unsqueeze(-1)
+
+        q_Bhd = q_Bhd / torch.sqrt(q_Bhd.square().sum(-1, keepdim=True) + 1e-6) * self.head_dim**-0.5
+        k_Bhd = k_Bhd / torch.sqrt(k_Bhd.square().sum(-1, keepdim=True) + 1e-6)
+        read_Bh2d = torch.stack([q_Bhd, k_Bhd], dim=-2) @ self.step_memory
+        u_Bhd = beta_Bh1 * (v_Bhd - decay_Bh1 * read_Bh2d[..., 1, :])
+        o_Bhd = decay_Bh1 * read_Bh2d[..., 0, :] + (k_Bhd * q_Bhd).sum(-1, keepdim=True) * u_Bhd
+        o_BThd = o_Bhd.unsqueeze(1).to(dtype)
+
+        o_BTD = (self.head_norm(o_BThd) * scale_BTh.unsqueeze(-1)).flatten(-2, -1)
+        o_BTD = o_BTD @ self.qkvo_weight[-1].to(dtype).t()
+        o_BTND = o_BTD.reshape(B, N, T, -1).transpose(1, 2)
+
+        new_state = ((decay_Bh1, k_Bhd, u_Bhd), conv_state)
+        if self.exnorm:
+            post_scale = o_BTND.square().mean(dim=-1, keepdim=True).add(1).rsqrt()
+            return post_scale * (input_BTND + o_BTND), new_state
+        return input_BTND + o_BTND, new_state
+
     def forward(
         self,
         input_BTND: Tensor,
@@ -96,6 +170,9 @@ class GatedDeltaNet(nn.Module):
     ) -> tuple[Tensor, GDNState | None]:
         B, T, N, _ = input_BTND.shape
         dtype = input_BTND.dtype
+
+        if self.step_memory is not None and T == 1:
+            return self._forward_step(input_BTND, mod_BTD, state)  # type: ignore
 
         if state is not None:
             gdn_state, conv_state = state

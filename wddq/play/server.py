@@ -347,7 +347,7 @@ def main():
                         help="regenerate the 4-frame chunk every N frames")
     parser.add_argument("--steps", type=int, default=4, help="model solver steps")
     parser.add_argument("--ae-steps", type=int, default=2, help="decoder solver steps")
-    parser.add_argument("--stock", action="store_true", help="skip compilation and the fast memory path")
+    parser.add_argument("--stock", action="store_true", help="reference loop without the speed-ups (needs more than 10 GB of GPU memory)")
     args = parser.parse_args()
 
     game = Game(args)
