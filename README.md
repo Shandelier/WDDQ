@@ -30,7 +30,8 @@ pip install -e .
 ```
 
 Requires a CUDA GPU. `causal-conv1d` builds a CUDA extension; if its install fails, install
-it separately with `pip install causal-conv1d --no-build-isolation`. Training logs to
+it separately with `pip install causal-conv1d --no-build-isolation`. Without it (for example
+no CUDA toolkit on the machine) a plain-PyTorch causal convolution is used instead. Training logs to
 Weights & Biases by default (log in with `wandb login`, set `WANDB_ENTITY` to choose an
 entity, or pass `use_wandb=false`).
 
@@ -65,6 +66,45 @@ world_model = load_world_model()  # CausalDiffuser, with the autoencoder as .aut
 
 Pass a local directory (e.g. a `git clone` of the Hub repo) to either loader, or to
 `--weights`, to skip the download.
+
+## Interactive play
+
+Play the model live in a browser (keyboard and mouse in, frames out):
+
+```bash
+pip install -e ".[play]"
+python -m wddq.play.scripts.fetch_start_frames --out start_frames   # a few 640x360 VPT frames
+python -m wddq.play.server --frames-dir start_frames                # then open http://localhost:8765
+```
+
+`wddq/play/engine.py` runs the rollout loop of `CausalDiffuser.rollout` one action at a time and
+adds inference-only speed-ups that leave the weights untouched:
+
+- weight matrices are stored in bf16 once instead of being cast on every call;
+- the diffuser, the pixel decoder and the predictor are compiled with `torch.compile` (CUDA graphs);
+- the single-step gated delta rule is written in plain PyTorch so the predictor compiles as one
+  graph; the 3.7 GB temporal memory is kept in per-layer buffers and updated in place, where the
+  stock loop rebuilds it on every frame (10.5 GB peak, which does not fit a 10 GB card);
+- optionally the 4-frame latent chunk is regenerated every 2 or 4 frames instead of every frame
+  (`--group`), trading input lag for speed.
+
+Measured on one A10 (24 GB), replaying recorded actions from 6 VPT segments of 32 frames, scored
+against the real frames (rollouts are stochastic; only averages are comparable). A setting is
+`group : model steps : decoder steps`:
+
+| setting | what changes | LPIPS ↓ | fps |
+|---|---|---|---|
+| stock loop, 1:10:4 | reference | 0.319 | 3.5 |
+| 1:10:4 | speed-ups only | 0.318 | 9.3 |
+| 1:4:1 | reacts every frame | 0.341 | 20.2 |
+| 2:4:2 | reacts every 2 frames | 0.333 | 21.1 |
+| 4:10:2 | reacts every 4 frames, full model steps | 0.328 | 22.8 |
+| 4:4:2 | reacts every 4 frames | 0.335 | 25.4 |
+
+`python -m wddq.play.bench` reports the frame rate on your GPU, and
+`python -m wddq.play.scripts.eval_quality` reproduces the table (after
+`python -m wddq.play.scripts.download_eval_episodes`). The first start compiles the networks,
+which takes a few minutes.
 
 ## Reproducing training
 
@@ -139,6 +179,7 @@ wddq/
   dataset/       data download/preprocessing, trajectory indexes
   evaluation/    DINOv2 features and polynomial-kernel MMD (KDD) used during validation
   nn/            shared layers, NorMuon optimizer, LPIPS
+  play/          real-time play: step-at-a-time engine, browser server, benchmarks
   utils/         config parsing and metric logging
   pretrained.py  loaders for the released weights
   inference.py   rollout generation from a start frame and actions

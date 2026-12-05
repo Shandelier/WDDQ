@@ -25,6 +25,9 @@ dependencies = [
     "wandb[media]",
 ]
 
+[project.optional-dependencies]
+play = ["aiohttp"]
+
 [tool.ruff]
 line-length = 100
 exclude = ["data", "__pycache__"]
