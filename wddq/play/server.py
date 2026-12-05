@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import json
 import queue
+import struct
 import threading
 import time
 from pathlib import Path
@@ -50,6 +51,7 @@ class Game:
         self.dy = 0.0
         self.playing = False
         self.sens = 0.5
+        self.consumed = [0.0, 0.0]  # raw mouse pixels already turned into actions (x, y)
         self.max_deg = 10.0
         self.pending_reset = 0  # index of start frame to load, or None
         self.pending_cfg = {"group": args.group, "steps": args.steps, "ae_steps": args.ae_steps}
@@ -92,10 +94,13 @@ class Game:
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self._broadcast, payload)
 
-    def send_frame(self, frame_HWC: np.ndarray):
+    def send_frame(self, frame_HWC: np.ndarray, tag=None):
+        """A frame goes out as 16 bytes (two float64: the mouse movement in pixels that this
+        frame already reflects) followed by the JPEG. The page shifts the picture by whatever
+        the player has moved since (camera reprojection)."""
         ok, jpg = cv2.imencode(".jpg", frame_HWC[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
         if ok:
-            self.send(jpg.tobytes())
+            self.send(struct.pack("<2d", *(tag or tuple(self.consumed))) + jpg.tobytes())
 
     def set_status(self, **status):
         self.status = status
@@ -109,12 +114,15 @@ class Game:
             buttons = [a or b for a, b in zip(self.buttons, self.buttons_latched)]
             self.buttons_latched = list(self.buttons)
             dx, dy, self.dx, self.dy = self.dx, self.dy, 0.0, 0.0
+            self.consumed[0] += dx
+            self.consumed[1] += dy
+            tag = tuple(self.consumed)
             sens, max_deg = self.sens, self.max_deg
         keybd = np.array([k in pressed for k in KEYS], dtype=bool)
         click = np.array(buttons, dtype=bool)
         # training data: camera = [dy, dx] * CAMERA_SCALER (pitch, yaw in degrees per frame)
         cam = np.array([dy, dx], dtype=np.float32) * CAMERA_SCALER * sens
-        return keybd, click, np.clip(cam, -max_deg, max_deg)
+        return keybd, click, np.clip(cam, -max_deg, max_deg), tag
 
     def run_sampler(self):
         last = 0.0
@@ -132,13 +140,13 @@ class Game:
     def run_sender(self):
         next_t = 0.0
         while True:
-            epoch, frame = self.frames.get()
+            epoch, frame, tag = self.frames.get()
             if epoch != self.epoch:
                 continue
             now = time.perf_counter()
             if next_t > now:
                 time.sleep(next_t - now)
-            self.send_frame(frame)
+            self.send_frame(frame, tag)
             now = time.perf_counter()
             next_t = max(next_t, now - self.frame_period) + self.frame_period
             self.sent_times = [t for t in self.sent_times if now - t < 2.0] + [now]
@@ -169,7 +177,7 @@ class Game:
             for _ in range(12):  # compiles every graph, including the chunk-end memory update
                 engine.push(*zero)
         engine.profile = True
-        last_done, start_name = time.perf_counter(), ""
+        last_done, start_name, tags = time.perf_counter(), "", []
 
         while True:
             with self.lock:
@@ -191,6 +199,7 @@ class Game:
                 frame = load_start_frame(self.frame_paths[reset])
                 start_name = str(self.frame_paths[reset])
                 engine.reset(frame)
+                tags.clear()
                 engine.timing = {"pred": 0.0, "diff": 0.0, "ae": 0.0, "frames": 0}
                 self.frame_period = TICK
                 self.send_frame(frame)
@@ -204,15 +213,17 @@ class Game:
                 continue
             if epoch != self.epoch:
                 continue
-            frames = engine.push(*action)
+            frames = engine.push(*action[:3])
+            tags.append(action[3])
             if not frames:
                 continue
             now = time.perf_counter()
             period = min(max((now - last_done) / len(frames), TICK), 1.0)
             self.frame_period = 0.8 * self.frame_period + 0.2 * period
             last_done = now
-            for f in frames:
-                self.frames.put((self.epoch, f))
+            for f, tag in zip(frames, tags[-len(frames):]):
+                self.frames.put((self.epoch, f, tag))
+            tags.clear()
             tm = engine.timing
             if tm["frames"] >= 12:
                 n = tm["frames"]
@@ -289,8 +300,9 @@ PAGE = r"""<!doctype html>
   <label>model steps <input id="steps" type="range" min="2" max="12" value="4"><b id="stepsv">4</b></label>
   <label>decoder steps <input id="ae" type="range" min="1" max="4" value="2"><b id="aev">2</b></label>
   <label>mouse <input id="sens" type="range" min="0.1" max="2" step="0.1" value="0.5"><b id="sensv">0.5</b></label>
+  <label><input id="warp" type="checkbox" checked> smooth camera</label>
 </div>
-<small>Click the picture to play, Esc to release the mouse (generation pauses). WASD move · Space jump · Shift sprint · C sneak · E inventory · 1–9 hotbar · left click attack · right click use · R reset.
+<small>Click the picture to play, Esc to release the mouse (generation pauses). WASD move · Space jump · Shift sprint · C sneak · E inventory · 1–9 hotbar · left click attack · right click use · R reset. "Smooth camera" shifts the last picture by the mouse movement the model has not drawn yet, at the display refresh rate.
 The game runs at 20 ticks per second; below 20 fps it slows down. "Reaction" trades input lag for speed: the model generates frames in chunks of four, and regenerating the chunk less often is cheaper. Changing it restarts the scene.</small>
 <script>
 const KEYMAP={KeyW:'forward',KeyS:'back',KeyA:'left',KeyD:'right',Space:'jump',ShiftLeft:'sprint',KeyC:'sneak',KeyE:'inventory',KeyQ:'ESC'};
@@ -298,27 +310,49 @@ for(let i=1;i<=9;i++)KEYMAP['Digit'+i]='hotbar.'+i;
 const $=id=>document.getElementById(id);
 const c=$('c'),ctx=c.getContext('2d'),hint=$('hint'),stat=$('stat');
 const held=new Set();let btn=[0,0],dx=0,dy=0,ws,locked=false,dirty=false,busy='connecting…';
+// Camera reprojection: the model answers 20 times a second and a few frames late. Every frame says how
+// much mouse movement it already contains (tag); the rest (cum - tag) is applied here by shifting the
+// last picture on every display refresh, so looking around follows the mouse immediately.
+// PX_PER_DEG is measured on the model (scripts/measure_camera_scale.py): yaw 4.75, pitch 5.0 px per degree.
+const PX_PER_DEG=4.8,DEG_PER_MOUSE_PX=0.15,MAX_SHIFT=110,HUD=[228,319,184,41];
+let bmp=null,tagX=0,tagY=0,cumX=0,cumY=0,sync=true,chain=Promise.resolve(),drawn='';
+function draw(){requestAnimationFrame(draw);if(!bmp)return;
+  let sx=0,sy=0;
+  if(locked&&$('warp').checked){const k=DEG_PER_MOUSE_PX*(+$('sens').value)*PX_PER_DEG;
+    sx=Math.round(Math.max(-MAX_SHIFT,Math.min(MAX_SHIFT,-(cumX-tagX)*k)));
+    sy=Math.round(Math.max(-MAX_SHIFT,Math.min(MAX_SHIFT,-(cumY-tagY)*k)))}
+  const key=bmp.id+':'+sx+':'+sy;if(key===drawn)return;drawn=key;
+  ctx.drawImage(bmp,0,0);if(!sx&&!sy)return;
+  ctx.drawImage(bmp,sx,sy);
+  if(sx>0)ctx.drawImage(bmp,0,0,1,360,0,sy,sx,360);      // stretch the border into the uncovered strip
+  if(sx<0)ctx.drawImage(bmp,639,0,1,360,640+sx,sy,-sx,360);
+  if(sy>0)ctx.drawImage(bmp,0,0,640,1,0,0,640,sy);
+  if(sy<0)ctx.drawImage(bmp,0,359,640,1,0,360+sy,640,-sy);
+  ctx.drawImage(bmp,...HUD,...HUD)}                        // hotbar and hearts stay where they are
+requestAnimationFrame(draw);let frameId=0;
 function send(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))}
 function flush(force){if(!locked&&!force)return;if(!dirty&&dx===0&&dy===0&&!force)return;
   send({k:[...held],b:btn,dx,dy,play:locked});dx=0;dy=0;dirty=false}
 setInterval(()=>flush(false),16);
 function setHint(){hint.style.display=locked?'none':'flex';hint.textContent=busy||'click to play'}
 function connect(){
-  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');ws.binaryType='blob';
+  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');ws.binaryType='arraybuffer';sync=true;
   ws.onmessage=async e=>{
     if(typeof e.data==='string'){const m=JSON.parse(e.data);
       if(m.frames){const s=$('start');s.innerHTML='';m.frames.forEach((f,i)=>s.add(new Option(f,i)))}
       if(m.state){busy=(m.state==='ready'||m.state==='playing')?'':m.state;setHint();
         if(m.group){$('group').value=m.group;$('steps').value=m.steps;$('stepsv').textContent=m.steps;$('ae').value=m.ae_steps;$('aev').textContent=m.ae_steps}
         stat.textContent=m.fps!==undefined?`${m.fps} fps · ${m.ms} ms/frame (memory ${m.ms_pred} + model ${m.ms_diff} + decoder ${m.ms_ae}) · ${m.vram_gb} GB`:m.state}
-    }else{const b=await createImageBitmap(e.data);ctx.drawImage(b,0,0);b.close()}};
+    }else{const buf=e.data;chain=chain.then(async()=>{const v=new DataView(buf),tx=v.getFloat64(0,true),ty=v.getFloat64(8,true);
+      const b=await createImageBitmap(new Blob([buf.slice(16)],{type:'image/jpeg'}));b.id=++frameId;if(bmp)bmp.close();
+      bmp=b;tagX=tx;tagY=ty;if(sync){cumX=tx+dx;cumY=ty+dy;sync=false}}).catch(()=>{})}};
   ws.onclose=()=>{busy='disconnected, retrying…';setHint();setTimeout(connect,1500)};
 }
 connect();
 c.addEventListener('click',()=>{if(!locked&&!busy)c.requestPointerLock()});
 document.addEventListener('pointerlockchange',()=>{locked=document.pointerLockElement===c;
   if(!locked){held.clear();btn=[0,0]}setHint();flush(true)});
-document.addEventListener('mousemove',e=>{if(locked){dx+=e.movementX;dy+=e.movementY}});
+document.addEventListener('mousemove',e=>{if(locked){dx+=e.movementX;dy+=e.movementY;cumX+=e.movementX;cumY+=e.movementY}});
 document.addEventListener('mousedown',e=>{if(!locked)return;if(e.button===0)btn[0]=1;if(e.button===2)btn[1]=1;dirty=true;flush(true);e.preventDefault()});
 document.addEventListener('mouseup',e=>{if(!locked)return;if(e.button===0)btn[0]=0;if(e.button===2)btn[1]=0;dirty=true});
 document.addEventListener('contextmenu',e=>e.preventDefault());
