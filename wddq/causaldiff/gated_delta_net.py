@@ -2,12 +2,16 @@ import einops as eo
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from causal_conv1d import causal_conv1d_fn
 from fla.ops import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
 from pydantic import BaseModel, ConfigDict
 from torch import Tensor
 
 from wddq.nn import FusedLinear, RMSNorm, mpparam
+
+try:
+    from causal_conv1d import causal_conv1d_fn
+except ImportError:  # e.g. no CUDA toolkit to build it; same operation in plain PyTorch
+    from wddq.nn.causal_conv import causal_conv1d_fn
 
 
 class GatedDeltaNetConfig(BaseModel):
